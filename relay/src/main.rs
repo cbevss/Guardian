@@ -8,6 +8,7 @@
 
 use axum::{
     extract::{ws::{Message, WebSocket, WebSocketUpgrade}, Query, State},
+    http::{HeaderMap, StatusCode},
     response::IntoResponse,
     routing::get,
     Router,
@@ -32,11 +33,27 @@ struct Room {
 #[derive(Clone, Default)]
 struct AppState {
     rooms: Arc<Mutex<HashMap<String, Room>>>,
+    /// The key each PC first connected with. Another "PC" using the same ID with a
+    /// different key is refused, so nobody can pretend to be his PC to the parent apps.
+    agent_keys: Arc<Mutex<HashMap<String, String>>>,
 }
 
 #[derive(Deserialize)]
 struct Params {
     id: String,
+    #[serde(default)]
+    key: String,
+}
+
+const MAX_ROOMS: usize = 2000;
+const MAX_PARENTS: usize = 8;
+
+/// Browsers send Origin; only pages served by this relay may open the parent sockets
+/// (stops a random website from talking to a home relay on localhost).
+fn same_origin(h: &HeaderMap) -> bool {
+    let Some(origin) = h.get("origin").and_then(|v| v.to_str().ok()) else { return true };
+    let Some(host) = h.get("host").and_then(|v| v.to_str().ok()) else { return false };
+    origin.split("://").nth(1).map_or(false, |o| o.eq_ignore_ascii_case(host))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -82,14 +99,19 @@ fn valid_id(id: &str) -> bool {
     id.len() == 9 && id.chars().all(|c| c.is_ascii_digit())
 }
 
-async fn agent_ws(ws: WebSocketUpgrade, Query(p): Query<Params>, State(s): State<AppState>) -> impl IntoResponse {
-    ws.on_upgrade(move |sock| async move { if valid_id(&p.id) { bridge(sock, p.id, s, Role::Agent).await } })
+fn valid_key(k: &str) -> bool { k.is_empty() || (k.len() == 64 && k.chars().all(|c| c.is_ascii_hexdigit())) }
+
+async fn agent_ws(ws: WebSocketUpgrade, Query(p): Query<Params>, State(s): State<AppState>) -> axum::response::Response {
+    if !valid_id(&p.id) || !valid_key(&p.key) { return StatusCode::BAD_REQUEST.into_response(); }
+    ws.max_message_size(32 << 20).on_upgrade(move |sock| async move { bridge(sock, p.id, p.key, s, Role::Agent).await })
 }
-async fn controller_ws(ws: WebSocketUpgrade, Query(p): Query<Params>, State(s): State<AppState>) -> impl IntoResponse {
-    ws.on_upgrade(move |sock| async move { if valid_id(&p.id) { bridge(sock, p.id, s, Role::Controller).await } })
+async fn controller_ws(ws: WebSocketUpgrade, h: HeaderMap, Query(p): Query<Params>, State(s): State<AppState>) -> axum::response::Response {
+    if !valid_id(&p.id) || !same_origin(&h) { return StatusCode::FORBIDDEN.into_response(); }
+    ws.max_message_size(8 << 20).on_upgrade(move |sock| async move { bridge(sock, p.id, String::new(), s, Role::Controller).await })
 }
-async fn parent_ws(ws: WebSocketUpgrade, Query(p): Query<Params>, State(s): State<AppState>) -> impl IntoResponse {
-    ws.on_upgrade(move |sock| async move { if valid_id(&p.id) { bridge(sock, p.id, s, Role::Parent(0)).await } })
+async fn parent_ws(ws: WebSocketUpgrade, h: HeaderMap, Query(p): Query<Params>, State(s): State<AppState>) -> axum::response::Response {
+    if !valid_id(&p.id) || !same_origin(&h) { return StatusCode::FORBIDDEN.into_response(); }
+    ws.max_message_size(8 << 20).on_upgrade(move |sock| async move { bridge(sock, p.id, String::new(), s, Role::Parent(0)).await })
 }
 
 fn txt(v: Value) -> Message { Message::Text(v.to_string()) }
@@ -99,12 +121,29 @@ async fn sink_busy(mut sock: WebSocket) -> Result<(), axum::Error> {
     sock.close().await
 }
 
-async fn bridge(sock: WebSocket, id: String, state: AppState, mut role: Role) {
+async fn bridge(sock: WebSocket, id: String, key: String, state: AppState, mut role: Role) {
     let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
 
     {
         let mut rooms = state.rooms.lock().await;
+        if !rooms.contains_key(&id) && rooms.len() >= MAX_ROOMS { let _ = sink_busy(sock).await; return; }
+        if role == Role::Agent {
+            let mut keys = state.agent_keys.lock().await;
+            let live = rooms.get(&id).and_then(|r| r.agent.as_ref()).map_or(false, |a| !a.is_closed());
+            let known = keys.get(&id).cloned();
+            let allowed = match (&known, key.is_empty()) {
+                (Some(k), _) => *k == key,           // must be the same PC as before
+                (None, false) => true,               // first time we've seen this PC's key
+                (None, true) => !live,               // older agent: can't replace a PC that's online
+            };
+            if !allowed { tracing::warn!("refused agent for {id}: key mismatch or already online"); let _ = sink_busy(sock).await; return; }
+            if known.is_none() && !key.is_empty() {
+                if keys.len() >= MAX_ROOMS * 4 { keys.clear(); }
+                keys.insert(id.clone(), key.clone());
+            }
+        }
         let room = rooms.entry(id.clone()).or_default();
+        if matches!(role, Role::Parent(_)) && room.parents.len() >= MAX_PARENTS { let _ = sink_busy(sock).await; return; }
         // Only one parent watches his screen at a time; the other is told who's busy instead of kicking them off.
         if role == Role::Controller && room.controller.as_ref().map_or(false, |c| !c.is_closed()) {
             let _ = sink_busy(sock).await;

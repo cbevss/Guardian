@@ -24,9 +24,27 @@ const validEmail = e => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e);
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
-    status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
+    status, headers: {
+      'content-type': 'application/json', 'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff', 'strict-transport-security': 'max-age=31536000; includeSubDomains',
+      'content-security-policy': "default-src 'none'; frame-ancestors 'none'", 'referrer-policy': 'no-referrer',
+    },
   });
 }
+
+/** Counts attempts per key in D1 (shared by every Worker instance). True = over the limit. */
+async function limited(env, key, max, windowMs) {
+  const t = now();
+  const row = await env.DB.prepare('SELECT n, reset FROM rate WHERE key = ?').bind(key).first();
+  if (!row || row.reset < t) {
+    await env.DB.prepare('INSERT INTO rate (key, n, reset) VALUES (?, 1, ?) ON CONFLICT(key) DO UPDATE SET n = 1, reset = excluded.reset').bind(key, t + windowMs).run();
+    return false;
+  }
+  if (row.n >= max) return true;
+  await env.DB.prepare('UPDATE rate SET n = n + 1 WHERE key = ?').bind(key).run();
+  return false;
+}
+const clientIp = req => req.headers.get('cf-connecting-ip') || 'local';
 const fail = (error, status = 400, extra = {}) => json({ ok: false, error, ...extra }, status);
 
 /** Same-length comparison that doesn't leak timing. */
@@ -46,7 +64,9 @@ async function hashPassword(pw, saltB64) {
 
 // ---------- email ----------
 async function mailKey(env) {
-  return crypto.subtle.importKey('raw', await crypto.subtle.digest('SHA-256', enc.encode(env.MAIL_KEY || 'dev-only')), 'AES-GCM', false, ['encrypt', 'decrypt']);
+  // No fallback: without the MAIL_KEY secret the saved email password would be readable by anyone with the code.
+  if (!env.MAIL_KEY) throw new Error('mail_key_missing');
+  return crypto.subtle.importKey('raw', await crypto.subtle.digest('SHA-256', enc.encode(env.MAIL_KEY)), 'AES-GCM', false, ['encrypt', 'decrypt']);
 }
 async function getMailSettings(env) {
   const row = await env.DB.prepare('SELECT value FROM settings WHERE key = ?').bind('mail').first();
@@ -118,6 +138,8 @@ async function issueCode(env, email, purpose) {
 async function checkCode(env, email, purpose, code) {
   const row = await env.DB.prepare('SELECT * FROM codes WHERE email = ? AND purpose = ?').bind(email, purpose).first();
   if (!row || now() > row.expires || row.tries >= 5) return 'expired';
+  // Asking for a new code resets the 5 tries, so also cap guesses per email per day.
+  if (await limited(env, `guess:${purpose}:${email}`, 20, 86_400_000)) return 'expired';
   if (!same(await sha256(String(code || '').trim() + email), row.hash)) {
     await env.DB.prepare('UPDATE codes SET tries = tries + 1 WHERE email = ? AND purpose = ?').bind(email, purpose).run();
     return 'wrong';
@@ -147,9 +169,18 @@ const resetText = (code, auto) => `${auto ? 'Someone typed the wrong Guardian pa
   `If this wasn't you, someone may be trying to get into Guardian. Your password hasn't changed, and they can't get in without this code.`;
 
 // ---------- API ----------
+const IP_LIMITS = {
+  '/api/signup': [10, 3_600_000], '/api/reset/request': [10, 3_600_000],
+  '/api/login': [30, 900_000], '/api/verify': [30, 900_000], '/api/reset/confirm': [30, 900_000], '/api/password': [20, 900_000],
+};
+// Spent on a wrong password for an email with no account, so both answers take the same time.
+const DUMMY_SALT = 'AAAAAAAAAAAAAAAAAAAAAA==';
+
 async function api(req, env, path) {
   const body = req.method === 'POST' || req.method === 'PUT' ? await req.json().catch(() => ({})) : {};
   const email = cleanEmail(body.email);
+  const lim = IP_LIMITS[path];
+  if (lim && req.method === 'POST' && await limited(env, `ip:${path}:${clientIp(req)}`, lim[0], lim[1])) return fail('too_many', 429);
 
   if (path === '/api/health') {
     if (env.RESEND_API_KEY) return json({ ok: true, mail: { service: 'resend', from: env.MAIL_FROM || 'onboarding@resend.dev' } });
@@ -181,7 +212,7 @@ async function api(req, env, path) {
 
   if (path === '/api/login' && req.method === 'POST') {
     const a = await env.DB.prepare('SELECT * FROM accounts WHERE email = ?').bind(email).first();
-    if (!a || !a.verified) return fail('wrong_login', 401);
+    if (!a || !a.verified) { await hashPassword(String(body.password || ''), DUMMY_SALT); return fail('wrong_login', 401); }
     if (a.locked_until > now()) return fail('locked', 423, { until: a.locked_until });
     const { hash } = await hashPassword(String(body.password || ''), a.pw_salt);
     if (!same(hash, a.pw_hash)) {
@@ -232,6 +263,9 @@ async function api(req, env, path) {
     if (String(body.password || '').length < 8) return fail('short_password');
     const { hash, salt } = await hashPassword(body.password);
     await env.DB.prepare('UPDATE accounts SET pw_hash = ?, pw_salt = ? WHERE email = ?').bind(hash, salt, who).run();
+    // Sign out every other device that had the old password.
+    const mine = await sha256((req.headers.get('authorization') || '').replace(/^Bearer\s+/i, ''));
+    await env.DB.prepare('DELETE FROM sessions WHERE email = ? AND token_hash != ?').bind(who, mine).run();
     return json({ ok: true });
   }
 
@@ -244,6 +278,7 @@ async function api(req, env, path) {
     if (path === '/api/admin/mail' && req.method === 'PUT') {
       const m = body.mail || {};
       if (!validEmail(cleanEmail(m.user)) || !m.pass || !m.host) return fail('bad_mail');
+      if (!env.MAIL_KEY) return fail('mail_key_missing', 500);
       await saveMailSettings(env, { host: String(m.host).trim(), port: Number(m.port) || 587, user: cleanEmail(m.user), pass: String(m.pass).replace(/\s+/g, '') });
       return json({ ok: true });
     }
@@ -274,6 +309,7 @@ async function ensureSchema(env) {
     env.DB.prepare('CREATE TABLE IF NOT EXISTS codes (email TEXT NOT NULL, purpose TEXT NOT NULL, hash TEXT NOT NULL, expires INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0, sent INTEGER NOT NULL, PRIMARY KEY (email, purpose))'),
     env.DB.prepare('CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, email TEXT NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL)'),
     env.DB.prepare('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)'),
+    env.DB.prepare('CREATE TABLE IF NOT EXISTS rate (key TEXT PRIMARY KEY, n INTEGER NOT NULL, reset INTEGER NOT NULL)'),
   ]);
   schemaReady = true;
 }
@@ -283,7 +319,7 @@ export default {
     const url = new URL(req.url);
     if (url.pathname.startsWith('/api/')) {
       try { await ensureSchema(env); return await api(req, env, url.pathname); }
-      catch (e) { return fail('server_error', 500); }
+      catch (e) { console.log('api error', url.pathname, String(e && e.stack || e)); return fail('server_error', 500); }
     }
     return env.ASSETS.fetch(req); // the website
   },
@@ -292,6 +328,7 @@ export default {
     await ensureSchema(env);
     await env.DB.prepare('DELETE FROM sessions WHERE expires < ?').bind(now()).run();
     await env.DB.prepare('DELETE FROM codes WHERE expires < ?').bind(now()).run();
+    await env.DB.prepare('DELETE FROM rate WHERE reset < ?').bind(now()).run();
     await env.DB.prepare('DELETE FROM accounts WHERE verified = 0 AND created < ?').bind(now() - 86_400_000).run();
   },
 };
