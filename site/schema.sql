@@ -28,3 +28,9 @@ CREATE TABLE IF NOT EXISTS settings (
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+-- Attempt counters for rate limiting (sign-up, login, codes)
+CREATE TABLE IF NOT EXISTS rate (
+  key   TEXT PRIMARY KEY,
+  n     INTEGER NOT NULL,
+  reset INTEGER NOT NULL
+);

@@ -102,7 +102,9 @@ function createWindow() {
       hintTray();
     }
   });
-  win.webContents.setWindowOpenHandler(({ url }) => { shell.openExternal(url); return { action: 'deny' }; });
+  win.webContents.setWindowOpenHandler(({ url }) => { if (/^https:\/\//i.test(url)) shell.openExternal(url); return { action: 'deny' }; });
+  // The window only ever shows Guardian's own local page.
+  win.webContents.on('will-navigate', (e, url) => { if (!url.startsWith(URL)) e.preventDefault(); });
   win.webContents.on('did-fail-load', () => setTimeout(() => win && win.loadURL(URL), 1500));
   win.loadURL(URL);
 }

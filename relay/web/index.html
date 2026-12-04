@@ -1571,6 +1571,22 @@ $('forget').onclick = () => {
   toast('His PC was removed from this app');
 };
 
+// Proves we know the pairing code without sending it, so a fake "PC" on the relay learns nothing.
+async function authMsg(m, code) {
+  const id = store.get('guardian.id') || '';
+  const flag = 'guardian.proof_ok.' + id;
+  const base = { type:'auth', parent_id: myId(), name: myName(), email: account() };
+  if (m.nonce) {
+    const key = await crypto.subtle.importKey('raw', enc.encode(String(code).trim().toUpperCase()), { name:'HMAC', hash:'SHA-256' }, false, ['sign']);
+    const sig = await crypto.subtle.sign('HMAC', key, enc.encode(`guardian-auth-v1|${m.nonce}|${base.parent_id}`));
+    store.set(flag, '1');
+    return { ...base, proof: [...new Uint8Array(sig)].map(b => b.toString(16).padStart(2, '0')).join('') };
+  }
+  // His PC has supported proofs before, so a request for the raw code means something is pretending to be it.
+  if (store.get(flag)) { toast('Blocked: something other than his PC asked for the pairing code'); return null; }
+  return { ...base, code };
+}
+
 function connectTo(id, code, manual) {
   ws = new WebSocket(wsUrl('/ws/controller'));
   ws.binaryType = 'blob';
@@ -1584,7 +1600,7 @@ function connectTo(id, code, manual) {
       return;
     }
     const m = JSON.parse(ev.data);
-    if (m.type === 'auth_required') send({ type:'auth', code, parent_id: myId(), name: myName(), email: account() });
+    if (m.type === 'auth_required') { const a = await authMsg(m, code); if (a) send(a); else ws.close(); }
     if (m.type === 'busy') { $('busy').hidden = false; scheduleReconnect(); }
     if (m.type === 'agent_left') ws.close();
     if (m.type === 'auth_failed') {
@@ -1631,7 +1647,7 @@ function startInbox(id, code) {
   inbox.onclose = () => { setLinked(false); setTimeout(() => startInbox(id, code), 5000); };
   inbox.onmessage = ev => {
     const m = JSON.parse(ev.data);
-    if (m.type === 'auth_required') sendInbox({ type:'auth', code, parent_id: myId(), name: myName(), email: account() });
+    if (m.type === 'auth_required') { authMsg(m, code).then(a => { if (a) sendInbox(a); else { inbox.onclose = null; inbox.close(); setLinked(false); } }); }
     if (m.type === 'parent_request') { if (!waitingParents.some(w => w.id === m.id)) waitingParents.push({ id:m.id, name:m.name }); renderParents(); parentAlert(m); }
     if (m.type === 'auth_pending') { setStatus('Waiting for approval', 'off'); renderEmpty('pending'); $('pending-card').hidden = false; }
     if (m.type === 'agent_left') setLinked(false);

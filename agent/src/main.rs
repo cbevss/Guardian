@@ -168,7 +168,7 @@ fn load_or_create_config() -> Config {
 enum ControlMsg {
     ControllerJoined,
     ControllerLeft,
-    Auth { code: String, #[serde(default)] parent_id: String, #[serde(default)] name: String, #[serde(default)] email: String },
+    Auth { #[serde(default)] code: String, #[serde(default)] proof: String, #[serde(default)] parent_id: String, #[serde(default)] name: String, #[serde(default)] email: String },
     SelectMonitor { index: usize },
     SetQuality { fps: u32, quality: u8 },
     /// x, y are 0..1 positions on the currently viewed monitor.
@@ -189,7 +189,7 @@ enum ControlMsg {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ParentMsg {
-    Auth { code: String, #[serde(default)] parent_id: String, #[serde(default)] name: String, #[serde(default)] email: String },
+    Auth { #[serde(default)] code: String, #[serde(default)] proof: String, #[serde(default)] parent_id: String, #[serde(default)] name: String, #[serde(default)] email: String },
     /// decision is "Temporary", "Approve" or "Deny"
     Decide { app: String, decision: policy::Decision },
     SetPolicy { policy: policy::Policy },
@@ -319,15 +319,42 @@ struct Session {
     /// The viewer's parent app ID, while it waits for approval.
     waiting_id: Option<String>,
     viewer_id: String,
+    /// Random challenge for the current viewer; the pairing code itself never crosses the relay.
+    nonce: String,
 }
 
 fn text(v: serde_json::Value) -> Message { Message::Text(v.to_string()) }
 fn to_parent(pid: u64, v: serde_json::Value) -> Message { text(json!({"type":"to_parent","pid":pid,"msg":v})) }
 
-/// Checks a pairing code with lockout. Shared by the viewer and parent inboxes.
-fn check_code(s: &mut Session, cfg: &Config, code: &str) -> Result<(), &'static str> {
+fn new_nonce() -> String {
+    let b: [u8; 24] = rand::random();
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// HMAC-SHA256(pairing code, "guardian-auth-v1|nonce|parent_id") as hex. Parent apps send this
+/// instead of the code, so a fake "PC" on the relay never learns the code.
+fn auth_proof(code: &str, nonce: &str, parent_id: &str) -> String {
+    use hmac::{Hmac, Mac};
+    let mut m = <Hmac<sha2::Sha256> as Mac>::new_from_slice(code.as_bytes()).expect("hmac key");
+    m.update(format!("guardian-auth-v1|{nonce}|{parent_id}").as_bytes());
+    m.finalize().into_bytes().iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Key the relay uses to recognise this PC, so nobody else can take its place.
+fn relay_key(code: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(format!("guardian-agent-key|{code}").as_bytes()).iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Checks a pairing code (or a proof of it) with lockout. Shared by the viewer and parent inboxes.
+fn check_code(s: &mut Session, cfg: &Config, code: &str, proof: &str, nonce: &str, parent_id: &str) -> Result<(), &'static str> {
     if s.locked_until.map_or(false, |t| Instant::now() < t) { return Err("locked"); }
-    let ok: bool = code.trim().to_uppercase().as_bytes().ct_eq(cfg.code.as_bytes()).into();
+    let ok: bool = if !proof.is_empty() {
+        !nonce.is_empty() && proof.trim().to_lowercase().as_bytes().ct_eq(auth_proof(&cfg.code, nonce, parent_id).as_bytes()).into()
+    } else {
+        // Older parent apps still send the code itself.
+        !code.trim().is_empty() && code.trim().to_uppercase().as_bytes().ct_eq(cfg.code.as_bytes()).into()
+    };
     if ok { s.failures = 0; return Ok(()); }
     s.failures += 1;
     if s.failures >= 5 { s.locked_until = Some(Instant::now() + Duration::from_secs(300)); s.failures = 0; }
@@ -336,8 +363,9 @@ fn check_code(s: &mut Session, cfg: &Config, code: &str) -> Result<(), &'static 
 
 /// Right code + a known parent app = in. Right code + a new parent app = wait
 /// for a parent to approve it (unless it's the very first one).
-fn admit(s: &mut Session, cfg: &Config, roster: &Roster, code: &str, id: &str, name: &str, email: &str) -> Admit {
-    if let Err(r) = check_code(s, cfg, code) { return Admit::No(r); }
+#[allow(clippy::too_many_arguments)]
+fn admit(s: &mut Session, cfg: &Config, roster: &Roster, code: &str, proof: &str, nonce: &str, id: &str, name: &str, email: &str) -> Admit {
+    if let Err(r) = check_code(s, cfg, code, proof, nonce, id) { return Admit::No(r); }
     if id.len() < 16 || id.len() > 64 { return Admit::No("update_app"); }
     if roster.list().is_empty() { roster.add_with_email(id, name, email); println!("first parent added: {name}"); return Admit::Yes; }
     if roster.is_parent(id) { roster.set_email(id, email); return Admit::Yes; }
@@ -358,7 +386,7 @@ fn parent_welcome(shared: &policy::Shared, roster: &Roster, you: &str) -> serde_
 }
 
 #[derive(Clone)]
-struct PState { authed: bool, id: String }
+struct PState { authed: bool, id: String, nonce: String }
 
 /// Sends everyone the latest lists (rules, requests, parents).
 async fn broadcast_roster(out: &mpsc::Sender<Message>, parents: &std::collections::HashMap<u64, PState>, shared: &policy::Shared, roster: &Roster) -> Result<(), Box<dyn std::error::Error>> {
@@ -369,7 +397,7 @@ async fn broadcast_roster(out: &mpsc::Sender<Message>, parents: &std::collection
 }
 
 async fn run(cfg: &Config, relay: &str, shared: &policy::Shared, roster: &Roster) -> Result<(), Box<dyn std::error::Error>> {
-    let url = format!("{}/ws/agent?id={}", relay.trim_end_matches('/'), cfg.id);
+    let url = format!("{}/ws/agent?id={}&key={}", relay.trim_end_matches('/'), cfg.id, relay_key(&cfg.code));
     let (ws, _) = tokio_tungstenite::connect_async(&url).await?;
     println!("connected to {relay}");
     let (mut sink, mut stream) = ws.split();
@@ -381,7 +409,7 @@ async fn run(cfg: &Config, relay: &str, shared: &policy::Shared, roster: &Roster
         }
     });
 
-    let mut s = Session { authed: false, failures: 0, locked_until: None, monitor: 0, fps: 8, quality: 60, last_clip: String::new(), waiting_id: None, viewer_id: String::new() };
+    let mut s = Session { authed: false, failures: 0, locked_until: None, monitor: 0, fps: 8, quality: 60, last_clip: String::new(), waiting_id: None, viewer_id: String::new(), nonce: String::new() };
     let mut tick = tokio::time::interval(Duration::from_millis(1000 / s.fps as u64));
     let mut clip_tick = tokio::time::interval(Duration::from_millis(1000));
     let mut inp = input::Input::new();
@@ -397,10 +425,11 @@ async fn run(cfg: &Config, relay: &str, shared: &policy::Shared, roster: &Roster
                 match cm {
                     ControlMsg::ControllerJoined => {
                         s.authed = false; s.waiting_id = None; shared.set_override(false);
-                        out_tx.send(text(json!({"type":"auth_required"}))).await?;
+                        s.nonce = new_nonce();
+                        out_tx.send(text(json!({"type":"auth_required","nonce":s.nonce}))).await?;
                     }
                     ControlMsg::ControllerLeft => { s.authed = false; inp.release_all(); shared.set_override(false); println!("controller left"); }
-                    ControlMsg::Auth { code, parent_id, name, email } => match admit(&mut s, cfg, roster, &code, &parent_id, &name, &email) {
+                    ControlMsg::Auth { code, proof, parent_id, name, email } => match { let n = s.nonce.clone(); admit(&mut s, cfg, roster, &code, &proof, &n, &parent_id, &name, &email) } {
                         Admit::Waiting => {
                             s.waiting_id = Some(parent_id.clone());
                             out_tx.send(text(json!({"type":"auth_pending"}))).await?;
@@ -417,24 +446,25 @@ async fn run(cfg: &Config, relay: &str, shared: &policy::Shared, roster: &Roster
                         Admit::No(reason) => out_tx.send(text(json!({"type":"auth_failed","reason":reason}))).await?,
                     },
                     ControlMsg::ParentJoined { pid } => {
-                        parents.insert(pid, PState { authed: false, id: String::new() });
-                        out_tx.send(to_parent(pid, json!({"type":"auth_required"}))).await?;
+                        let nonce = new_nonce();
+                        parents.insert(pid, PState { authed: false, id: String::new(), nonce: nonce.clone() });
+                        out_tx.send(to_parent(pid, json!({"type":"auth_required","nonce":nonce}))).await?;
                     }
                     ControlMsg::ParentLeft { pid } => { parents.remove(&pid); }
                     ControlMsg::FromParent { pid, msg } => {
                         let Ok(pm) = serde_json::from_value::<ParentMsg>(msg) else { continue };
-                        let me = parents.get(&pid).cloned().unwrap_or(PState { authed: false, id: String::new() });
+                        let me = parents.get(&pid).cloned().unwrap_or(PState { authed: false, id: String::new(), nonce: String::new() });
                         // A parent removed while connected loses access straight away.
                         let authed = me.authed && roster.is_parent(&me.id);
                         match pm {
-                            ParentMsg::Auth { code, parent_id, name, email } => match admit(&mut s, cfg, roster, &code, &parent_id, &name, &email) {
+                            ParentMsg::Auth { code, proof, parent_id, name, email } => match admit(&mut s, cfg, roster, &code, &proof, &me.nonce, &parent_id, &name, &email) {
                                 Admit::Yes => {
-                                    parents.insert(pid, PState { authed: true, id: parent_id.clone() });
+                                    parents.insert(pid, PState { authed: true, id: parent_id.clone(), nonce: me.nonce.clone() });
                                     println!("parent {pid} authenticated");
                                     out_tx.send(to_parent(pid, parent_welcome(shared, roster, &parent_id))).await?;
                                 }
                                 Admit::Waiting => {
-                                    parents.insert(pid, PState { authed: false, id: parent_id.clone() });
+                                    parents.insert(pid, PState { authed: false, id: parent_id.clone(), nonce: me.nonce.clone() });
                                     out_tx.send(to_parent(pid, json!({"type":"auth_pending"}))).await?;
                                     let m = json!({"type":"parent_request","id":parent_id,"name":clean_name(&name)});
                                     for (p2, st) in &parents { if st.authed { out_tx.send(to_parent(*p2, m.clone())).await?; } }
@@ -596,4 +626,15 @@ async fn run(cfg: &Config, relay: &str, shared: &policy::Shared, roster: &Roster
     shared.set_override(false); // connection lost: restrictions back on
     writer.abort();
     Ok(())
+}
+
+#[cfg(test)]
+mod auth_tests {
+    use super::*;
+    #[test]
+    fn proof_matches_parent_app() {
+        // Same value the parent app's WebCrypto HMAC produces.
+        assert_eq!(auth_proof("ABCDEFGH2345", "00ff", "parent-app-id-0001"),
+                   "7bf39e6ef27783962cb742d99d043bb00a0dff4f8431a689c04395a9516c15b6");
+    }
 }
