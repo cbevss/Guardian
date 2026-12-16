@@ -1,3 +1,11 @@
 [workspace]
 members = ["relay", "agent"]
 resolver = "2"
+
+# The pairing code is stretched with 600,000 hash rounds; keep that fast in test builds too.
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.hmac]
+opt-level = 3
+[profile.dev.package.pbkdf2]
+opt-level = 3

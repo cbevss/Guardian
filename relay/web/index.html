@@ -1151,6 +1151,7 @@ body:not(.linked) #screen-wrap, body:not(.linked) .rules-grid, body:not(.linked)
 
 <div id="toast-wrap"></div>
 
+<script src="e2e.js"></script>
 <script>
 const $ = id => document.getElementById(id);
 const canvas = $('screen'), ctx = canvas.getContext('2d');
@@ -1529,8 +1530,19 @@ function toast(text, dur = 2600) {
   wrap.appendChild(el);
   setTimeout(() => { el.classList.add('out'); setTimeout(() => el.remove(), 220); }, dur);
 }
-function send(obj) { if (ws?.readyState === 1) ws.send(JSON.stringify(obj)); }
-function sendInbox(obj) { if (inbox?.readyState === 1) inbox.send(JSON.stringify(obj)); }
+// Everything sent to his PC is end-to-end encrypted (see e2e.js). Until a socket's
+// channel is open nothing is sent at all, so nothing can leave in the clear by accident.
+function secureSend(sock, obj, binary) {
+  if (sock?.readyState !== 1) return;
+  const s = sock.sess;
+  if (s) return s.send(async () => {
+    const m = binary ? await s.sealBin(E2E.JSON_KIND, enc.encode(JSON.stringify(obj))) : JSON.stringify(await s.sealJson(obj));
+    if (sock.readyState === 1 && sock.sess === s) sock.send(m);
+  });
+  if (sock.legacy) sock.send(JSON.stringify(obj)); // his PC hasn't updated to encryption yet
+}
+function send(obj) { secureSend(ws, obj, true); }
+function sendInbox(obj) { secureSend(inbox, obj, false); }
 const wsUrl = p => `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}${p}?id=${store.get('guardian.id') || $('devid').value.trim()}`;
 
 // ── Connection ───────────────────────────────────────────────
@@ -1571,64 +1583,111 @@ $('forget').onclick = () => {
   toast('His PC was removed from this app');
 };
 
-// Proves we know the pairing code without sending it, so a fake "PC" on the relay learns nothing.
-async function authMsg(m, code) {
-  const id = store.get('guardian.id') || '';
-  const flag = 'guardian.proof_ok.' + id;
-  const base = { type:'auth', parent_id: myId(), name: myName(), email: account() };
-  if (m.nonce) {
-    const key = await crypto.subtle.importKey('raw', enc.encode(String(code).trim().toUpperCase()), { name:'HMAC', hash:'SHA-256' }, false, ['sign']);
-    const sig = await crypto.subtle.sign('HMAC', key, enc.encode(`guardian-auth-v1|${m.nonce}|${base.parent_id}`));
-    store.set(flag, '1');
-    return { ...base, proof: [...new Uint8Array(sig)].map(b => b.toString(16).padStart(2, '0')).join('') };
-  }
-  // His PC has supported proofs before, so a request for the raw code means something is pretending to be it.
-  if (store.get(flag)) { toast('Blocked: something other than his PC asked for the pairing code'); return null; }
-  return { ...base, code };
+const E2E = window.GuardianE2E;
+// The pairing code stretched into a key (takes a moment, so it's worked out once per code).
+let pairing = { for: '', key: null };
+function pairingKey(id, code) {
+  const k = id + '|' + String(code).trim().toUpperCase();
+  if (pairing.for !== k) pairing = { for: k, key: E2E.psk(code, id) };
+  return pairing.key;
 }
 
-function connectTo(id, code, manual) {
-  ws = new WebSocket(wsUrl('/ws/controller'));
-  ws.binaryType = 'blob';
-  ws.onclose = () => { onConnected(false); };
-  ws.onmessage = async ev => {
-    if (typeof ev.data !== 'string') {
-      const ab = await ev.data.arrayBuffer();
-      const bmp = await createImageBitmap(new Blob([ab.slice(1)], { type:'image/jpeg' }));
-      if (canvas.width !== bmp.width || canvas.height !== bmp.height) { canvas.width = bmp.width; canvas.height = bmp.height; }
-      ctx.drawImage(bmp, 0, 0); bmp.close();
+/**
+ * Runs the encrypted channel on a socket to his PC. role: 'c' = screen viewer, 'p' = inbox.
+ *   on.msg(m, trusted)  a message from his PC. trusted = it came through the encrypted channel.
+ *   on.frame(bytes)     a picture of his screen
+ *   on.relay(m)         the relay's own notices ("his PC left", "someone else is watching")
+ *   on.fail(why)        the channel can't be trusted any more: 'fake' = whatever answered didn't know the pairing code
+ * Messages are handled strictly one at a time, in the order they arrived.
+ */
+function secure(sock, role, id, code, on) {
+  const pinned = 'guardian.e2e_ok.' + id;
+  let chain = Promise.resolve();
+  sock.onmessage = ev => { chain = chain.then(() => step(ev.data)).catch(() => on.fail('e2e')); };
+  async function step(data) {
+    if (typeof data !== 'string') {
+      const buf = data instanceof Blob ? await data.arrayBuffer() : data;
+      if (sock.legacy) return on.frame(new Uint8Array(buf));
+      if (!sock.sess) return;
+      const r = await sock.sess.openBin(buf);
+      return r.kind === E2E.FRAME_KIND ? on.frame(r.data) : on.msg(JSON.parse(dec.decode(r.data)), true);
+    }
+    const m = JSON.parse(data);
+    if (m.type === 'agent_left' || m.type === 'busy') { if (m.type === 'agent_left') { sock.sess = null; sock.hs = null; } return on.relay(m); }
+    if (m.type === 'e2e') { if (sock.sess) return on.msg(await sock.sess.openJson(m), true); return; }
+    if (m.type === 'e2e_hello') {
+      sock.sess = null; sock.legacy = false;
+      sock.hs = await E2E.respond(role, id, await pairingKey(id, code), m);
+      sock.send(JSON.stringify(sock.hs.msg));
       return;
     }
-    const m = JSON.parse(ev.data);
-    if (m.type === 'auth_required') { const a = await authMsg(m, code); if (a) send(a); else ws.close(); }
-    if (m.type === 'busy') { $('busy').hidden = false; scheduleReconnect(); }
-    if (m.type === 'agent_left') ws.close();
-    if (m.type === 'auth_failed') {
-      const why = { locked:'Too many wrong codes. Locked for 5 minutes', denied:'Another parent declined this app', removed:'This app was removed as a parent', update_app:'Update Guardian to connect' }[m.reason] || 'Wrong pairing code. Check it in Settings';
-      toast(why);
-      if (m.reason === 'wrong_code') vault.setCode('');
-      if (m.reason === 'denied' || m.reason === 'removed') { vault.setCode(''); }
-      ws.close();
+    if (m.type === 'e2e_ready' && sock.hs) {
+      const hs = sock.hs; sock.hs = null;
+      try { sock.sess = await hs.finish(m); } catch { return on.fail('fake'); }
+      store.set(pinned, '1');
+      let proof;
+      try { proof = await E2E.deviceProof(sock.sess.th); } catch { toast("Guardian couldn't save this app's key on this PC"); return on.fail('e2e'); }
+      secureSend(sock, { type:'auth', parent_id: myId(), name: myName(), email: account(), ...proof }, role === 'c');
+      return;
+    }
+    if (m.type === 'e2e_error') return on.fail('e2e');
+    if (sock.sess) return; // once the channel is open, nothing in the clear is listened to
+    if (m.type === 'auth_failed' && sock.hs) { sock.hs = null; return on.msg(m, false); } // wrong pairing code, or locked
+    if (m.type === 'auth_required') {
+      // An older Guardian on his PC that can't encrypt yet. Allowed only until his PC has updated once:
+      // after that, anything asking for the pairing code in the clear is not his PC.
+      if (store.get(pinned)) return on.fail('fake');
+      sock.legacy = true;
+      sock.send(JSON.stringify({ type:'auth', code, parent_id: myId(), name: myName(), email: account() }));
+      return;
+    }
+    if (sock.legacy) return on.msg(m, false);
+  }
+}
+const FAIL_TEXT = { locked:'Too many wrong codes. Locked for 5 minutes', denied:'Another parent declined this app', removed:'This app was removed as a parent', update_app:'Update Guardian to connect', device_changed:'This app has to be approved by a parent again' };
+const failText = r => FAIL_TEXT[r] || 'Wrong pairing code. Check it in Settings';
+const BLOCKED = 'Blocked: something other than his PC answered';
 
-    }
-    if (m.type === 'hello') {
-      policy = m.policy || policy;
-      renderUnrestricted();
-      onConnected(true);
-      renderTopbarActions('view');
-      // Build monitor select
-      const sel = $('monitors');
-      if (sel) {
-        sel.innerHTML = '';
-        m.monitors.forEach(mon => sel.add(new Option(`Screen ${mon.index + 1}${mon.primary ? ' (main)':''} · ${mon.width}×${mon.height}`, mon.index)));
+function connectTo(id, code, manual) {
+  const sock = ws = new WebSocket(wsUrl('/ws/controller'));
+  sock.binaryType = 'arraybuffer';
+  sock.onclose = () => { onConnected(false); };
+  secure(sock, 'c', id, code, {
+    relay(m) {
+      if (m.type === 'busy') { $('busy').hidden = false; scheduleReconnect(); }
+      if (m.type === 'agent_left') sock.close();
+    },
+    fail(why) { if (why === 'fake') toast(BLOCKED, 5000); sock.close(); },
+    async frame(bytes) {
+      const bmp = await createImageBitmap(new Blob([bytes.subarray(1)], { type:'image/jpeg' }));
+      if (canvas.width !== bmp.width || canvas.height !== bmp.height) { canvas.width = bmp.width; canvas.height = bmp.height; }
+      ctx.drawImage(bmp, 0, 0); bmp.close();
+    },
+    async msg(m, trusted) {
+      if (m.type === 'auth_failed') {
+        toast(failText(m.reason));
+        if (trusted && (m.reason === 'denied' || m.reason === 'removed')) vault.setCode('');
+        sock.close();
       }
-    }
-    if (m.type === 'policy') { policy = m.policy; renderUnrestricted(); }
-    if (m.type === 'clipboard') {
-      try { await navigator.clipboard.writeText(m.text); toast('Clipboard copied from their PC'); }
-      catch { toast('Their clipboard: ' + m.text.slice(0, 80)); }
-    }
-  };
+      if (m.type === 'hello') {
+        policy = m.policy || policy;
+        renderUnrestricted();
+        onConnected(true);
+        renderTopbarActions('view');
+        // Build monitor select
+        const sel = $('monitors');
+        if (sel) {
+          sel.innerHTML = '';
+          m.monitors.forEach(mon => sel.add(new Option(`Screen ${mon.index + 1}${mon.primary ? ' (main)':''} · ${mon.width}×${mon.height}`, mon.index)));
+        }
+      }
+      if (m.type === 'policy') { policy = m.policy; renderUnrestricted(); }
+      if (m.type === 'clipboard') {
+        try { await navigator.clipboard.writeText(m.text); toast('Clipboard copied from their PC'); }
+        catch { toast('Their clipboard: ' + m.text.slice(0, 80)); }
+      }
+    },
+  });
 }
 
 // Runs once the app is unlocked.
@@ -1640,17 +1699,20 @@ function afterUnlock() {
 }
 
 // ── Inbox (approval requests) ─────────────────────────────────
+let identityReset = false;
 function startInbox(id, code) {
   if (inbox?.readyState <= 1) return;
   const url = `${location.protocol === 'https:' ? 'wss':'ws'}://${location.host}/ws/parent?id=${id}`;
-  inbox = new WebSocket(url);
-  inbox.onclose = () => { setLinked(false); setTimeout(() => startInbox(id, code), 5000); };
-  inbox.onmessage = ev => {
-    const m = JSON.parse(ev.data);
-    if (m.type === 'auth_required') { authMsg(m, code).then(a => { if (a) sendInbox(a); else { inbox.onclose = null; inbox.close(); setLinked(false); } }); }
+  const sock = inbox = new WebSocket(url);
+  sock.onclose = () => { setLinked(false); setTimeout(() => startInbox(id, code), 5000); };
+  secure(sock, 'p', id, code, {
+    relay(m) { if (m.type === 'agent_left') setLinked(false); },
+    // Not his PC, or the channel broke: drop it and start a fresh one (onclose retries).
+    fail(why) { if (why === 'fake') toast(BLOCKED, 5000); sock.close(); },
+    frame() {},
+    async msg(m, trusted) {
     if (m.type === 'parent_request') { if (!waitingParents.some(w => w.id === m.id)) waitingParents.push({ id:m.id, name:m.name }); renderParents(); parentAlert(m); }
     if (m.type === 'auth_pending') { setStatus('Waiting for approval', 'off'); renderEmpty('pending'); $('pending-card').hidden = false; }
-    if (m.type === 'agent_left') setLinked(false);
     if (m.type === 'activity') renderActivity(m);
     if (m.type === 'usage') renderUsage(m.usage);
     if (m.type === 'apps') renderApps(m.apps);
@@ -1659,10 +1721,19 @@ function startInbox(id, code) {
     if (m.type === 'file_ack' || m.type === 'file_saved') onFileAck(m);
     if (m.type === 'tool_done') onToolDone(m);
     if (m.type === 'auth_failed') {
-      inbox.onclose = null; inbox.close(); setLinked(false);
-      const why = { locked:'Too many wrong codes. Locked for 5 minutes', denied:'Another parent declined this app', removed:'This app was removed as a parent', update_app:'Update Guardian to connect' }[m.reason] || 'Wrong pairing code. Check it in Settings';
-      toast(why, 5000);
-      if (m.reason !== 'locked') vault.setCode('');
+      sock.onclose = null; sock.close(); setLinked(false);
+      // His PC knows this app's ID under a different key (this app's saved key was lost):
+      // start again as a new app, which a parent then approves.
+      if (trusted && m.reason === 'device_changed' && !identityReset) {
+        identityReset = true;
+        store.set('guardian.parent_id', '');
+        try { await E2E.resetDevice(); } catch {}
+        toast(failText(m.reason), 6000);
+        setTimeout(() => startInbox(id, code), 500);
+        return;
+      }
+      toast(failText(m.reason), 5000);
+      if (trusted && (m.reason === 'denied' || m.reason === 'removed')) vault.setCode('');
       renderEmpty(); goTo('connect');
     }
     if (m.type === 'parent_hello') {
@@ -1679,7 +1750,8 @@ function startInbox(id, code) {
       if ($('req-modal').dataset.app === m.app) closeModal();
       renderQueue();
     }
-  };
+    },
+  });
 }
 
 // ── Requests rendering ────────────────────────────────────────

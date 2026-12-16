@@ -80,6 +80,13 @@ Allowed website lookups go through **Cloudflare for Families** (1.1.1.3), which
 also blocks adult and malware sites. It can be changed with `dns_upstream` in
 `agent.json`.
 
+## Privacy and security
+Everything between your app and his PC (his screen, files, clipboard, the rules,
+your mouse and keyboard) is end-to-end encrypted with keys made from the pairing
+code. The relay only passes scrambled data along and can't read or change it,
+wherever it runs. Keep the pairing code private: it is what lets an app in.
+Details are in [SECURITY.md](SECURITY.md).
+
 ## Known limits
 - Browser **VPN/proxy extensions** can tunnel around the website filter. Deny
   VPN apps when they're requested, and keep an eye on browser extensions.
@@ -95,5 +102,7 @@ also blocks adult and malware sites. It can be changed with `dns_upstream` in
 ```
 cargo test --workspace
 cargo run -p guardian-relay          # viewer at http://localhost:8080
-cargo run -p guardian-agent          # test mode: no service, no system changes
+bash scripts/e2e-live-test.sh        # relay + agent + the app's encryption, on this PC only
 ```
+Don't `cargo run -p guardian-agent` on a PC you use: even without the service it
+applies the default rules, and closes every program nobody has approved.

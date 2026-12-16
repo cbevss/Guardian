@@ -9,6 +9,8 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# This workflow publishes the programs both PCs install by themselves, so it is kept tight:
+# every action is pinned to an exact commit, and the token can only write releases.
 permissions:
   contents: write
 
@@ -20,10 +22,10 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
 
@@ -32,10 +34,14 @@ jobs:
         run: echo "GUARDIAN_VERSION=1.0.${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
 
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
+
+      - name: Test the encryption end to end (relay + agent + the app's JavaScript)
+        shell: bash
+        run: bash scripts/e2e-live-test.sh
 
       - name: Build Guardian
-        run: cargo build --release --workspace
+        run: cargo build --release --workspace --locked
 
       - name: Build the child PC installer
         run: |
@@ -68,7 +74,7 @@ jobs:
           cp target/release/guardian-agent.exe dist/guardian-agent.exe
           gh release upload "v${GUARDIAN_VERSION}" dist/guardian-agent.exe dist/Guardian-Child-PC-Setup.exe --clobber
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: Guardian
           path: |

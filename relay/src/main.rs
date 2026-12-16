@@ -3,8 +3,9 @@
 //! Guardian relay: links one agent (child's PC) with
 //!   - one controller (the live screen viewer), and
 //!   - any number of parents (approval inbox, e.g. you and your mum).
-//! It only forwards messages. The agent checks the pairing code itself,
-//! so the relay alone can't unlock anything.
+//! It only forwards messages, and can't read them: his PC and each parent app
+//! encrypt everything end to end with keys made from the pairing code, which the
+//! relay never sees (agent/src/e2e.rs). All the relay learns is who is connected.
 
 use axum::{
     extract::{ws::{Message, WebSocket, WebSocketUpgrade}, Query, State},
@@ -73,6 +74,7 @@ async fn main() {
         .route("/ws/controller", get(controller_ws))
         .route("/ws/parent", get(parent_ws))
         .fallback_service(ServeDir::new(web_dir))
+        .layer(axum::middleware::map_response(security_headers))
         .with_state(state);
 
     let addr = std::env::var("GUARDIAN_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".into());
@@ -93,6 +95,17 @@ async fn main() {
         println!("Relay mode: put this behind HTTPS (e.g. Caddy) before using it over the internet");
     }
     axum::serve(listener, app).await.unwrap();
+}
+
+/// The Guardian page can't be put inside another site's frame (clickjacking) or have its type guessed.
+async fn security_headers(mut res: axum::response::Response) -> axum::response::Response {
+    use axum::http::{header, HeaderValue};
+    let h = res.headers_mut();
+    h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'"));
+    res
 }
 
 fn valid_id(id: &str) -> bool {
