@@ -22,7 +22,7 @@
 use aes_gcm::{aead::{Aead, KeyInit, Payload}, Aes256Gcm, Nonce};
 use base64::Engine as _;
 use hmac::{Hmac, Mac};
-use p256::{ecdh::EphemeralSecret, ecdsa::signature::Verifier, elliptic_curve::sec1::ToEncodedPoint, PublicKey};
+use p256::{ecdh::EphemeralSecret, ecdsa::signature::Verifier, elliptic_curve::{sec1::ToSec1Point, Generate}, PublicKey};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -143,8 +143,8 @@ pub struct Channel { pub sealer: Sealer, pub opener: Opener, pub th: [u8; 32], p
 pub struct Handshake { secret: EphemeralSecret, nonce: [u8; 32], public: Vec<u8>, role: Role }
 impl Handshake {
     pub fn new(role: Role) -> Self {
-        let secret = EphemeralSecret::random(&mut rand::rngs::OsRng);
-        let public = secret.public_key().to_encoded_point(false).as_bytes().to_vec();
+        let secret = EphemeralSecret::generate();
+        let public = secret.public_key().to_sec1_point(false).as_bytes().to_vec();
         Handshake { secret, nonce: rand::random(), public, role }
     }
     pub fn hello(&self) -> Value {
@@ -187,8 +187,8 @@ pub mod tests {
     pub struct Parent { pub sealer: Sealer, pub opener: Opener, pub th: [u8; 32], pub auth: Value, confirm_agent: [u8; 32] }
     impl Parent {
         pub fn answer(role: Role, device_id: &str, psk: &[u8; 32], hello: &Value) -> Parent {
-            let secret = EphemeralSecret::random(&mut rand::rngs::OsRng);
-            let public = secret.public_key().to_encoded_point(false).as_bytes().to_vec();
+            let secret = EphemeralSecret::generate();
+            let public = secret.public_key().to_sec1_point(false).as_bytes().to_vec();
             let pn: [u8; 32] = rand::random();
             let (an, ap) = (unb64(hello["nonce"].as_str().unwrap()).unwrap(), unb64(hello["pub"].as_str().unwrap()).unwrap());
             let shared = secret.diffie_hellman(&PublicKey::from_sec1_bytes(&ap).unwrap());
@@ -206,8 +206,8 @@ pub mod tests {
         }
     }
     pub fn device_key() -> (SigningKey, String) {
-        let sk = SigningKey::random(&mut rand::rngs::OsRng);
-        let public = b64(sk.verifying_key().to_encoded_point(false).as_bytes());
+        let sk = SigningKey::generate();
+        let public = b64(sk.verifying_key().to_sec1_point(false).as_bytes());
         (sk, public)
     }
     pub fn sign_device(sk: &SigningKey, th: &[u8; 32]) -> String {

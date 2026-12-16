@@ -14,7 +14,7 @@ rand = "0.8"
 subtle = "2"
 hmac = "0.12"
 sha2 = "0.10"
-p256 = { version = "0.13", features = ["ecdh", "ecdsa"] }
+p256 = { version = "0.14", features = ["ecdh", "ecdsa", "getrandom"] }
 aes-gcm = "0.10"
 hkdf = "0.12"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
