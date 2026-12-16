@@ -1721,7 +1721,7 @@ function renderQueue() {
 function decide(app, decision) {
   sendInbox({ type:'decide', app, decision });
 }
-function esc(s) { const d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
+function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
 function timeAgo(ts) {
   if (!ts) return '';
   const s = Math.floor((Date.now() - new Date(ts)) / 1000);

@@ -136,14 +136,13 @@ async function issueCode(env, email, purpose) {
   return { ok: true, code };
 }
 async function checkCode(env, email, purpose, code) {
-  const row = await env.DB.prepare('SELECT * FROM codes WHERE email = ? AND purpose = ?').bind(email, purpose).first();
-  if (!row || now() > row.expires || row.tries >= 5) return 'expired';
   // Asking for a new code resets the 5 tries, so also cap guesses per email per day.
   if (await limited(env, `guess:${purpose}:${email}`, 20, 86_400_000)) return 'expired';
-  if (!same(await sha256(String(code || '').trim() + email), row.hash)) {
-    await env.DB.prepare('UPDATE codes SET tries = tries + 1 WHERE email = ? AND purpose = ?').bind(email, purpose).run();
-    return 'wrong';
-  }
+  // Count the attempt first, in one statement, so many guesses sent at once can't all slip under the limit.
+  const row = await env.DB.prepare('UPDATE codes SET tries = tries + 1 WHERE email = ? AND purpose = ? AND tries < 5 AND expires >= ? RETURNING hash')
+    .bind(email, purpose, now()).first();
+  if (!row) return 'expired';
+  if (!same(await sha256(String(code || '').trim() + email), row.hash)) return 'wrong';
   await env.DB.prepare('DELETE FROM codes WHERE email = ? AND purpose = ?').bind(email, purpose).run();
   return 'ok';
 }
@@ -214,16 +213,17 @@ async function api(req, env, path) {
     const a = await env.DB.prepare('SELECT * FROM accounts WHERE email = ?').bind(email).first();
     if (!a || !a.verified) { await hashPassword(String(body.password || ''), DUMMY_SALT); return fail('wrong_login', 401); }
     if (a.locked_until > now()) return fail('locked', 423, { until: a.locked_until });
+    // Count the attempt before checking it, so guesses sent at once can't all slip under the limit.
+    const counted = await env.DB.prepare('UPDATE accounts SET fails = fails + 1 WHERE email = ? RETURNING fails').bind(email).first();
     const { hash } = await hashPassword(String(body.password || ''), a.pw_salt);
     if (!same(hash, a.pw_hash)) {
-      const fails = a.fails + 1;
+      const fails = counted ? counted.fails : a.fails + 1;
       if (fails >= MAX_FAILS) {
         await env.DB.prepare('UPDATE accounts SET fails = 0, locked_until = ? WHERE email = ?').bind(now() + LOCK_MIN * 60_000, email).run();
         const c = await issueCode(env, email, 'reset');
         if (c.ok) await sendMail(env, email, 'Your Guardian reset code', resetText(c.code, true)).catch(() => {});
         return fail('locked', 423, { emailed: true });
       }
-      await env.DB.prepare('UPDATE accounts SET fails = ? WHERE email = ?').bind(fails, email).run();
       return fail('wrong_login', 401, { left: MAX_FAILS - fails });
     }
     await env.DB.prepare('UPDATE accounts SET fails = 0, locked_until = 0 WHERE email = ?').bind(email).run();

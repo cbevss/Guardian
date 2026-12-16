@@ -182,13 +182,23 @@ async fn bridge(sock: WebSocket, id: String, key: String, state: AppState, mut r
         let rooms = state.rooms.lock().await;
         let Some(room) = rooms.get(&id) else { continue };
         match role {
-            Role::Controller => if let Some(a) = &room.agent { let _ = a.send(msg); },
+            Role::Controller => {
+                // These message types are the relay's own words to the agent. A viewer that sent one
+                // could pose as the relay (and so as any parent), so they never pass through.
+                if let Message::Text(t) = &msg {
+                    let ty = serde_json::from_str::<Value>(t).ok().and_then(|v| v["type"].as_str().map(str::to_owned));
+                    if matches!(ty.as_deref(), None | Some("controller_joined" | "controller_left" | "parent_joined" | "parent_left" | "from_parent")) { continue; }
+                }
+                if let Some(a) = &room.agent { let _ = a.send(msg); }
+            }
             Role::Parent(pid) => {
                 // Wrap so the agent knows which parent is talking.
                 let Message::Text(t) = msg else { continue };
                 let Ok(inner) = serde_json::from_str::<Value>(&t) else { continue };
                 if let Some(a) = &room.agent { let _ = a.send(txt(json!({"type":"from_parent","pid":pid,"msg":inner}))); }
             }
+            // An agent socket that has been replaced no longer speaks for this PC.
+            Role::Agent if !room.agent.as_ref().map_or(false, |a| a.same_channel(&tx)) => continue,
             Role::Agent => match &msg {
                 Message::Text(t) => {
                     let v: Value = serde_json::from_str(t).unwrap_or(Value::Null);
