@@ -25,7 +25,7 @@ sysinfo = { version = "0.32", default-features = false, features = ["system", "u
 base64 = "0.22"
 
 [target.'cfg(windows)'.dependencies]
-xcap = "0.0.14"
+xcap = "0.10.1"
 enigo = "0.2"
 arboard = "3"
 ureq = { version = "2", features = ["json"] }
