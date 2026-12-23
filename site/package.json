@@ -11,7 +11,7 @@
     "test": "node test/api.test.mjs"
   },
   "devDependencies": {
-    "wrangler": "^4.159.0"
+    "wrangler": "^4.176.0"
   },
   "dependencies": {
     "worker-mailer": "^1.3.1"
